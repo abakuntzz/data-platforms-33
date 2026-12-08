@@ -4,6 +4,10 @@ set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 team=${TEAM:-team33}
 prefix=${TABLE_PREFIX:-$team}
+if ! command -v psql >/dev/null 2>&1; then
+    source /usr/cloudberry-db/cloudberry-env.sh
+fi
+export PGHOST=${PGHOST:-team-05-nn}
 export PGUSER=${PGUSER:-$team}
 export PGDATABASE=${PGDATABASE:-idp}
 
@@ -47,9 +51,12 @@ aliases = {
     'lpepdropoffdatetime': 'dropoff_at',
     'dropoffdatetime': 'dropoff_at',
     'pulocationid': 'pickup_location_id',
+    'pickupzoneid': 'pickup_location_id',
     'dolocationid': 'dropoff_location_id',
 }
 types = {
+    'pickup_day': 'date',
+    'amount_cents': 'numeric',
     'pickup_at': 'timestamp',
     'dropoff_at': 'timestamp',
     'pickup_location_id': 'integer',
@@ -83,6 +90,8 @@ with path.open(encoding='utf-8-sig', newline='') as source:
     if len(set(columns)) != len(columns) or any(not name or len(name) > 63 for name in columns):
         sys.exit('Некорректные или повторяющиеся имена столбцов CSV.')
     missing = required.difference(columns)
+    if 'amount_cents' in columns:
+        missing.discard('total_amount')
     if missing:
         sys.exit(f'В CSV отсутствуют столбцы: {", ".join(sorted(missing))}')
 
@@ -107,6 +116,11 @@ for name in columns:
         select_columns.append(identifier)
     else:
         select_columns.append(f"NULLIF({identifier}, '')::{data_type}")
+
+# В учебном CSV сумма хранится в центах. Исходное поле также сохраняем.
+if 'total_amount' not in columns:
+    table_columns.append('"total_amount" numeric')
+    select_columns.append("NULLIF(\"amount_cents\", '')::numeric / 100")
 
 print(rows, path.stat().st_size)
 print(', '.join(external_columns))
