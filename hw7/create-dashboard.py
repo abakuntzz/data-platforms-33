@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Создание источника Hive, графиков и дашборда через API Superset."""
 
 import json
 import os
@@ -111,7 +110,6 @@ def layout(title, chart_ids):
 
 
 def main():
-    # Проверяем живые данные предыдущего ДЗ до создания объектов в Superset.
     conn = hive.Connection(host=HOST, port=PORT, username="hadoop", database="hw5")
     try:
         cursor = conn.cursor()
@@ -143,8 +141,7 @@ def main():
     )
     dashboard_id = find_or_create(
         "dashboard", lambda item: item.get("dashboard_title") == TITLE,
-        {"dashboard_title": TITLE, "published": True,
-         "description": "Статистика цветов из Hive, ДЗ 5"},
+        {"dashboard_title": TITLE, "published": True},
     )
 
     specs = [
