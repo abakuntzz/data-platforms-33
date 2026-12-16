@@ -8,7 +8,13 @@ mkdir -p "$HW7_HOME"
 if [[ ! -x $HW7_VENV/bin/python ]]; then
     "$HW7_PYTHON" -m venv "$HW7_VENV"
 fi
-"$HW7_VENV/bin/python" -m pip install --quiet 'apache_superset==6.1.0' 'pyhive[hive_pure_sasl]'
+
+curl -fsSL https://raw.githubusercontent.com/apache/superset/6.1.0/requirements/base.txt \
+    | sed '/^-e[[:space:]]/d' > "$HW7_HOME/superset-constraints.txt"
+"$HW7_VENV/bin/python" -m pip install --quiet \
+    -c "$HW7_HOME/superset-constraints.txt" \
+    'apache_superset==6.1.0' 'pyhive[hive_pure_sasl]' rich cachetools
+"$HW7_VENV/bin/python" -m pip check
 
 if [[ ! -f $HW7_HOME/secret-key ]]; then
     "$HW7_VENV/bin/python" -c 'import secrets; print(secrets.token_urlsafe(48))' > "$HW7_HOME/secret-key"
