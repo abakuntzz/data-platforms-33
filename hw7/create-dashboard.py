@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 import sys
 from http.cookiejar import CookieJar
 from urllib.error import HTTPError, URLError
@@ -15,6 +16,7 @@ BASE = os.environ["SUPERSET_URL"].rstrip("/")
 TITLE = os.environ["DASHBOARD_TITLE"]
 HOST = os.environ["HIVE_HOST"]
 PORT = int(os.environ["HIVE_PORT"])
+SNAPSHOT = os.path.join(os.environ["HW7_HOME"], "colours-stats.sqlite")
 TOKEN = ""
 CSRF = ""
 OPENER = build_opener(HTTPCookieProcessor(CookieJar()))
@@ -109,17 +111,38 @@ def layout(title, chart_ids):
     return json.dumps(positions)
 
 
+def write_snapshot(rows):
+    os.makedirs(os.path.dirname(SNAPSHOT), mode=0o700, exist_ok=True)
+    with sqlite3.connect(SNAPSHOT) as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS colours_stats_snapshot (
+            colour TEXT PRIMARY KEY,
+            row_count INTEGER NOT NULL,
+            max_number INTEGER NOT NULL,
+            sum_number INTEGER NOT NULL,
+            avg_number REAL NOT NULL
+        )""")
+        conn.execute("DELETE FROM colours_stats_snapshot")
+        conn.executemany(
+            "INSERT INTO colours_stats_snapshot VALUES (?, ?, ?, ?, ?)",
+            [(str(colour), int(count), int(maximum), int(total), float(average))
+             for colour, count, maximum, total, average in rows],
+        )
+    os.chmod(SNAPSHOT, 0o600)
+
+
 def main():
     conn = hive.Connection(host=HOST, port=PORT, username="hadoop", database="hw5")
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT colour, row_count, max_number, sum_number, avg_number FROM colours_stats ORDER BY colour")
+        cursor.execute("SELECT colour, row_count, max_number, sum_number, avg_number FROM colours_stats")
         rows = cursor.fetchall()
     finally:
         conn.close()
     if not rows:
         raise RuntimeError("Таблица Hive hw5.colours_stats пуста")
     print("Проверка Hive, строк:", len(rows), "данные:", rows)
+    write_snapshot(rows)
+    print("Локальный снимок:", SNAPSHOT)
 
     global TOKEN, CSRF
     login = api("POST", "security/login", {
@@ -130,14 +153,14 @@ def main():
     CSRF = api("GET", "security/csrf_token/")["result"]
 
     database_id = find_or_create(
-        "database", lambda item: item.get("database_name") == "hw7-hive",
-        {"database_name": "hw7-hive", "sqlalchemy_uri": f"hive://hadoop@{HOST}:{PORT}/hw5",
-         "expose_in_sqllab": True, "allow_dml": False, "allow_ctas": False},
+        "database", lambda item: item.get("database_name") == "hw7-snapshot",
+        {"database_name": "hw7-snapshot", "sqlalchemy_uri": "sqlite:////" + SNAPSHOT.lstrip("/"),
+         "expose_in_sqllab": True, "allow_dml": False, "allow_ctas": False,
+         "cache_timeout": -1},
     )
     dataset_id = find_or_create(
-        "dataset", lambda item: item.get("table_name") == "colours_stats"
-        and item.get("schema") == "hw5",
-        {"database": database_id, "schema": "hw5", "table_name": "colours_stats"},
+        "dataset", lambda item: item.get("table_name") == "colours_stats_snapshot",
+        {"database": database_id, "table_name": "colours_stats_snapshot"},
     )
     dashboard_id = find_or_create(
         "dashboard", lambda item: item.get("dashboard_title") == TITLE,
