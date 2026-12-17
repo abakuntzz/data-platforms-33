@@ -1,210 +1,191 @@
 #!/usr/bin/env python3
 
+import argparse
+import getpass
 import json
-import os
-import sqlite3
-import sys
+from html.parser import HTMLParser
 from http.cookiejar import CookieJar
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
-from urllib.request import HTTPCookieProcessor, Request, build_opener
-
-from pyhive import hive
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
 
 
-BASE = os.environ["SUPERSET_URL"].rstrip("/")
-TITLE = os.environ["DASHBOARD_TITLE"]
-HOST = os.environ["HIVE_HOST"]
-PORT = int(os.environ["HIVE_PORT"])
-SNAPSHOT = os.path.join(os.environ["HW7_HOME"], "colours-stats.sqlite")
-TOKEN = ""
-CSRF = ""
-OPENER = build_opener(HTTPCookieProcessor(CookieJar()))
+TITLE = "team33_user33"
+DATASET_ID = 1  # Общий датасет public.taxi_small на учебном стенде
 
 
-def api(method, path, payload=None):
-    data = None if payload is None else json.dumps(payload).encode("utf-8")
-    headers = {"Accept": "application/json", "Referer": BASE + "/"}
-    if data is not None:
-        headers["Content-Type"] = "application/json"
-    if TOKEN:
-        headers["Authorization"] = "Bearer " + TOKEN
-    if CSRF and method != "GET":
-        headers["X-CSRFToken"] = CSRF
-    request = Request(BASE + "/api/v1/" + path, data=data, headers=headers, method=method)
-    try:
-        with OPENER.open(request, timeout=60) as response:
+class CSRFInput(HTMLParser):
+    token = ""
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "input" and attrs.get("name") == "csrf_token":
+            self.token = attrs.get("value", "")
+
+
+def csrf_token(response):
+    parser = CSRFInput()
+    parser.feed(response.read().decode())
+    if not parser.token:
+        raise RuntimeError("На странице Superset не найден CSRF-токен")
+    return parser.token
+
+
+def connect(base, user):
+    opener = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()))
+    login_url = base + "/login/"
+    with opener.open(login_url, timeout=20) as response:
+        token = csrf_token(response)
+    form = urlencode({
+        "username": user, "password": getpass.getpass("Пароль Superset: "), "csrf_token": token,
+    }).encode()
+    request = Request(login_url, data=form, headers={"Referer": login_url})
+    with opener.open(request, timeout=20) as response:
+        if urlsplit(response.url).path.rstrip("/") == "/login":
+            raise RuntimeError("Не удалось войти в Superset")
+        token = csrf_token(response)
+
+    def api(path, body=None, method=None):
+        data = None if body is None else json.dumps(body).encode()
+        headers = {"Accept": "application/json", "Referer": base + "/", "X-CSRFToken": token}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        request = Request(f"{base}/api/v1/{path}", data=data, headers=headers, method=method)
+        with opener.open(request, timeout=30) as response:
             return json.load(response)
-    except HTTPError as exc:
-        body = exc.read().decode("utf-8", "replace")
-        raise RuntimeError(f"API {method} {path}: HTTP {exc.code}: {body}") from exc
-    except URLError as exc:
-        raise RuntimeError(f"Superset недоступен: {exc}") from exc
+
+    return api
 
 
-def items(path):
-    page = 0
-    while True:
-        query = quote(f"(page:{page},page_size:100)")
-        response = api("GET", f"{path}/?q={query}")
-        values = response.get("result", [])
-        yield from values
-        if len(values) < 100:
-            break
-        page += 1
-
-
-def find_or_create(path, predicate, body):
-    for item in items(path):
-        if predicate(item):
-            return int(item["id"])
-    return int(api("POST", path + "/", body)["id"])
-
-
-def metric(label, expression):
-    return {
-        "expressionType": "SQL",
-        "sqlExpression": expression,
-        "label": label,
-        "hasCustomLabel": True,
-        "optionName": "metric_" + label.lower().replace(" ", "_"),
-    }
-
-
-def chart(name, dataset_id, dashboard_id, viz_type, params):
-    body = {
-        "slice_name": name,
-        "datasource_id": dataset_id,
-        "datasource_type": "table",
-        "viz_type": viz_type,
-        "dashboards": [dashboard_id],
-        "params": json.dumps({"datasource": f"{dataset_id}__table", "viz_type": viz_type, **params}),
-    }
-    for item in items("chart"):
-        if item.get("slice_name") == name:
-            chart_id = int(item["id"])
-            api("PUT", f"chart/{chart_id}", body)
-            return chart_id
-    return int(api("POST", "chart/", body)["id"])
-
-
-def layout(title, chart_ids):
+def layout(charts):
     positions = {
         "DASHBOARD_VERSION_KEY": "v2",
         "ROOT_ID": {"id": "ROOT_ID", "type": "ROOT", "children": ["GRID_ID"]},
-        "GRID_ID": {"id": "GRID_ID", "type": "GRID", "children": ["ROW-1"], "parents": ["ROOT_ID"]},
-        "HEADER_ID": {"id": "HEADER_ID", "type": "HEADER", "meta": {"text": title}},
-        "ROW-1": {
-            "id": "ROW-1", "type": "ROW", "children": [],
-            "parents": ["ROOT_ID", "GRID_ID"],
-            "meta": {"background": "BACKGROUND_TRANSPARENT"},
-        },
+        "GRID_ID": {"id": "GRID_ID", "type": "GRID", "children": [], "parents": ["ROOT_ID"]},
+        "HEADER_ID": {"id": "HEADER_ID", "type": "HEADER", "meta": {"text": TITLE}},
     }
-    for index, (chart_id, name) in enumerate(chart_ids, 1):
-        key = f"CHART-{index}"
-        positions["ROW-1"]["children"].append(key)
-        positions[key] = {
-            "id": key, "type": "CHART", "children": [],
-            "parents": ["ROOT_ID", "GRID_ID", "ROW-1"],
-            "meta": {"chartId": chart_id, "sliceName": name, "width": 4, "height": 50},
+    for offset in range(0, len(charts), 2):
+        row = charts[offset:offset + 2]
+        row_id = f"ROW-{offset // 2 + 1}"
+        positions["GRID_ID"]["children"].append(row_id)
+        positions[row_id] = {
+            "id": row_id, "type": "ROW", "children": [], "parents": ["ROOT_ID", "GRID_ID"],
+            "meta": {"background": "BACKGROUND_TRANSPARENT"},
         }
+        for chart_id, name in row:
+            key = f"CHART-{chart_id}"
+            positions[row_id]["children"].append(key)
+            positions[key] = {
+                "id": key, "type": "CHART", "children": [], "parents": ["ROOT_ID", "GRID_ID", row_id],
+                "meta": {"chartId": chart_id, "sliceName": name, "width": 12 // len(row), "height": 40},
+            }
     return json.dumps(positions)
 
 
-def write_snapshot(rows):
-    os.makedirs(os.path.dirname(SNAPSHOT), mode=0o700, exist_ok=True)
-    with sqlite3.connect(SNAPSHOT) as conn:
-        conn.execute("""CREATE TABLE IF NOT EXISTS colours_stats_snapshot (
-            colour TEXT PRIMARY KEY,
-            row_count INTEGER NOT NULL,
-            max_number INTEGER NOT NULL,
-            sum_number INTEGER NOT NULL,
-            avg_number REAL NOT NULL
-        )""")
-        conn.execute("DELETE FROM colours_stats_snapshot")
-        conn.executemany(
-            "INSERT INTO colours_stats_snapshot VALUES (?, ?, ?, ?, ?)",
-            [(str(colour), int(count), int(maximum), int(total), float(average))
-             for colour, count, maximum, total, average in rows],
-        )
-    os.chmod(SNAPSHOT, 0o600)
+def dimension(sql, label):
+    return {"expressionType": "SQL", "sqlExpression": sql, "label": label}
+
+
+def axis(column, **options):
+    return {"x_axis": column, "groupby": [], "show_legend": False, **options}
+
+
+def metric(name, sql, label):
+    return {
+        "expressionType": "SQL", "sqlExpression": sql, "label": label,
+        "hasCustomLabel": True, "optionName": name,
+    }
 
 
 def main():
-    conn = hive.Connection(host=HOST, port=PORT, username="hadoop", database="hw5")
-    try:
-        cursor = conn.cursor()
-        cursor.execute("SELECT colour, row_count, max_number, sum_number, avg_number FROM colours_stats")
-        rows = cursor.fetchall()
-    finally:
-        conn.close()
-    if not rows:
-        raise RuntimeError("Таблица Hive hw5.colours_stats пуста")
-    print("Проверка Hive, строк:", len(rows), "данные:", rows)
-    write_snapshot(rows)
-    print("Локальный снимок:", SNAPSHOT)
+    parser = argparse.ArgumentParser(description="Публикация team33_user33 в учебном Superset")
+    parser.add_argument("--url", default="http://127.0.0.1:28488")
+    parser.add_argument("--user", default="student")
+    args = parser.parse_args()
+    base = args.url.rstrip("/")
+    api = connect(base, args.user)
 
-    global TOKEN, CSRF
-    login = api("POST", "security/login", {
-        "username": "admin", "password": os.environ["SUPERSET_ADMIN_PASSWORD"],
-        "provider": "db", "refresh": True,
-    })
-    TOKEN = login["access_token"]
-    CSRF = api("GET", "security/csrf_token/")["result"]
+    dataset = api(f"dataset/{DATASET_ID}")["result"]
+    if (dataset["schema"], dataset["table_name"]) != ("public", "taxi_small"):
+        raise RuntimeError(f"Датасет {DATASET_ID} должен указывать на public.taxi_small")
 
-    database_id = find_or_create(
-        "database", lambda item: item.get("database_name") == "hw7-snapshot",
-        {"database_name": "hw7-snapshot", "sqlalchemy_uri": "sqlite:////" + SNAPSHOT.lstrip("/"),
-         "expose_in_sqllab": True, "allow_dml": False, "allow_ctas": False,
-         "cache_timeout": -1},
+    query = urlencode({"q": f"(filters:!((col:dashboard_title,opr:eq,value:{TITLE})))"})
+    dashboards = api("dashboard/?" + query)["result"]
+    if len(dashboards) > 1:
+        raise RuntimeError(f"Найдено несколько дашбордов с названием {TITLE}")
+    dashboard = dashboards[0] if dashboards else api(
+        "dashboard/", {"dashboard_title": TITLE, "slug": TITLE, "published": False},
     )
-    dataset_id = find_or_create(
-        "dataset", lambda item: item.get("table_name") == "colours_stats_snapshot",
-        {"database": database_id, "table_name": "colours_stats_snapshot"},
-    )
-    dashboard_id = find_or_create(
-        "dashboard", lambda item: item.get("dashboard_title") == TITLE,
-        {"dashboard_title": TITLE, "published": True},
-    )
+    dashboard_id = dashboard["id"]
+    existing = {
+        chart["slice_name"]: chart["id"] for chart in api(f"dashboard/{dashboard_id}/charts")["result"]
+    }
 
+    day = dimension("CAST(pickup_day AS VARCHAR)", "Дата")
+    hour = dimension("TO_CHAR(pickup_at, 'HH24:00')", "Час посадки")
+    zone = dimension("CAST(pickup_zone_id AS VARCHAR)", "ID зоны посадки")
+    passengers = dimension("CAST(passenger_count AS VARCHAR)", "Пассажиры в записи")
+    trips = metric("trips", "COUNT(*)", "Поездки")
+    revenue = metric("revenue", "ROUND(SUM(amount_cents)::numeric / 100, 2)", "Выручка, $")
+    distance = metric("distance", "ROUND(AVG(trip_distance)::numeric, 2)", "Средняя дистанция, мили")
     specs = [
-        (f"{TITLE}: количество по цветам", "pie", {
-            "groupby": ["colour"], "metric": metric("Количество", "SUM(row_count)"),
-            "row_limit": 100, "show_legend": True,
-        }),
-        (f"{TITLE}: сумма чисел", "pie", {
-            "groupby": ["colour"], "metric": metric("Сумма", "SUM(sum_number)"),
-            "row_limit": 100, "show_legend": True,
-        }),
-        (f"{TITLE}: таблица статистики", "table", {
-            "query_mode": "aggregate", "groupby": ["colour"],
-            "metrics": [metric("Количество", "SUM(row_count)"),
-                        metric("Максимум", "MAX(max_number)"),
-                        metric("Среднее", "AVG(avg_number)")],
-            "row_limit": 100,
-        }),
+        ("team33 — поездки по дням", "echarts_timeseries_bar", day, [trips], [day, True],
+         axis(day, x_axis_label_rotation=30)),
+        ("team33 — поездки по часам посадки", "echarts_timeseries_line", hour, [trips], [hour, True],
+         axis(hour)),
+        ("team33 — топ-10 зон посадки", "echarts_timeseries_bar", zone, [trips], [trips, False],
+         axis(zone, orientation="horizontal", row_limit=10, show_value=True,
+              x_axis_sort=trips["label"], x_axis_sort_asc=True)),
+        ("team33 — поездки по числу пассажиров", "pie", passengers, [trips], [trips, False],
+         {"groupby": [passengers], "metric": trips, "donut": True, "label_type": "percent",
+          "sort_by_metric": True, "show_legend": True}),
+        ("team33 — дневные итоги", "table", day, [trips, revenue, distance], [day, True],
+         {"query_mode": "aggregate", "groupby": [day], "column_config": {
+             "Поездки": {"d3NumberFormat": ",d"},
+             "Выручка, $": {"d3NumberFormat": ",.2f"},
+             "Средняя дистанция, мили": {"d3NumberFormat": ".2f"},
+         }}),
     ]
-    chart_ids = [(chart(name, dataset_id, dashboard_id, viz_type, params), name)
-                 for name, viz_type, params in specs]
-    api("PUT", f"dashboard/{dashboard_id}", {
-        "dashboard_title": TITLE, "published": True,
-        "position_json": layout(TITLE, chart_ids),
-    })
-    detail = api("GET", f"dashboard/{dashboard_id}")["result"]
-    saved_layout = json.loads(detail["position_json"])
-    actual_ids = {v.get("meta", {}).get("chartId") for v in saved_layout.values()
-                  if isinstance(v, dict) and v.get("type") == "CHART"}
-    expected_ids = {chart_id for chart_id, _ in chart_ids}
-    if not expected_ids.issubset(actual_ids):
-        raise RuntimeError(f"В дашборде не все графики: {actual_ids} вместо {expected_ids}")
-    dashboard_url = f"{BASE}/superset/dashboard/{dashboard_id}/"
-    print(f"Dashboard {TITLE}: {dashboard_url}")
-    print("Графики:", chart_ids)
+
+    charts = []
+    for name, viz_type, column, metrics, sort, settings in specs:
+        params = {
+            "datasource": f"{DATASET_ID}__table", "viz_type": viz_type,
+            "metrics": metrics, "row_limit": 100, "time_range": "No filter", **settings,
+        }
+        context = {
+            "datasource": {"id": DATASET_ID, "type": "table"},
+            "queries": [{
+                "columns": [column], "metrics": metrics, "orderby": [sort], "row_limit": params["row_limit"],
+            }],
+            "form_data": params, "result_type": "full", "result_format": "json",
+        }
+        result = api("chart/data", {**context, "force": True})["result"]
+        rows = result[0]["data"]
+        if not rows:
+            raise RuntimeError(f"График «{name}» не вернул данные")
+        body = {
+            "slice_name": name, "datasource_id": DATASET_ID, "datasource_type": "table", "viz_type": viz_type,
+            "params": json.dumps(params), "query_context": json.dumps(context),
+        }
+        chart_id = existing.get(name)
+        if chart_id is None:
+            chart_id = api("chart/", {**body, "dashboards": [dashboard_id]})["id"]
+        else:
+            api(f"chart/{chart_id}", body, method="PUT")
+        charts.append((chart_id, name))
+        print(f"{name} — {len(rows)} строк")
+
+    api(f"dashboard/{dashboard_id}", {
+        "published": True, "slug": TITLE, "position_json": layout(charts),
+    }, method="PUT")
+    print(f"Откройте {base}/ и выберите Dashboards → {TITLE}")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except Exception as exc:
-        print(f"ДЗ7 не завершено: {exc}", file=sys.stderr)
-        sys.exit(1)
+    except HTTPError as exc:
+        raise SystemExit(f"Superset вернул HTTP {exc.code}: {exc.url}") from None
+    except (RuntimeError, URLError) as exc:
+        raise SystemExit(str(exc)) from None
